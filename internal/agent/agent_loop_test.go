@@ -14,7 +14,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"testing"
 
@@ -28,7 +27,7 @@ import (
 // mockLLMProvider 简单 LLM provider mock（按调用顺序返回预设回复）
 type mockLLMProvider struct {
 	mu    sync.Mutex
-	queue []string // 每次 ChatCompletion 弹出队首
+	queue []llm.ChatCompletionResponse // 每次 ChatCompletion 弹出队首
 }
 
 func (m *mockLLMProvider) Name() string              { return "mock" }
@@ -41,9 +40,9 @@ func (m *mockLLMProvider) ChatCompletion(_ context.Context, _ llm.ChatCompletion
 	if len(m.queue) == 0 {
 		return &llm.ChatCompletionResponse{Content: ""}, nil
 	}
-	content := m.queue[0]
+	resp := m.queue[0]
 	m.queue = m.queue[1:]
-	return &llm.ChatCompletionResponse{Content: content}, nil
+	return &resp, nil
 }
 
 func (m *mockLLMProvider) ChatCompletionStream(_ context.Context, _ llm.ChatCompletionRequest) (<-chan llm.StreamChunk, apperrors.AppError) {
@@ -53,51 +52,15 @@ func (m *mockLLMProvider) ChatCompletionStream(_ context.Context, _ llm.ChatComp
 	return ch, nil
 }
 
-// TestParseToolCall 验证 LLM 响应中 ToolCall 标记的解析
-func TestParseToolCall(t *testing.T) {
-	cases := []struct {
-		name      string
-		response  string
-		wantNil   bool
-		wantName  string
-		wantIDArg string
-	}{
-		{
-			name:     "no tool call",
-			response: "just a plain text answer",
-			wantNil:  true,
-		},
-		{
-			name:     "tool call with single arg",
-			response: `thinking...<|ToolCall|>[{"name":"get_tft_champion","parameters":{"id":"TFT18_Vayne"}}]<|/ToolCall|>`,
-			wantName: "get_tft_champion",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			call := parseToolCall(tc.response)
-			if tc.wantNil {
-				assert.Nil(t, call)
-				return
-			}
-			require.NotNil(t, call)
-			assert.Equal(t, tc.wantName, call.Name)
-			if tc.wantIDArg != "" {
-				var params map[string]string
-				require.NoError(t, json.Unmarshal(call.Parameters, &params))
-				assert.Equal(t, tc.wantIDArg, params["id"])
-			}
-		})
-	}
-}
-
 // TestAgentLoop_ToolCallFlow 验证 Agent Loop 在 mock LLM 下能正常完成 final answer
 //
 // Phase 17-A 验收：Agent Loop 本身对游戏无知（不依赖 tft / lol / 任何插件）。
 // 这里用 mock LLM 走完整 ChatWithTools，验证它不会因为没有插件就 panic 或卡住。
 func TestAgentLoop_ToolCallFlow(t *testing.T) {
 	mock := &mockLLMProvider{
-		queue: []string{"直接回答：薇恩是 1 费英雄。"},
+		queue: []llm.ChatCompletionResponse{
+			{Content: "直接回答：薇恩是 1 费英雄。"},
+		},
 	}
 
 	prevInstance := agentInstance

@@ -73,7 +73,7 @@ func TestAddToolResult_Image_PopulatesImages(t *testing.T) {
 	agent.newConversation()
 	agent.AddUserMessage("帮我看看屏幕")
 
-	call := &ToolCall{Name: "capture_screenshot"}
+	tc := llm.ToolCall{ID: "call_1", Name: "capture_screenshot", Arguments: "{}"}
 	dataURI := "data:image/jpeg;base64,/9j/4AAQfake"
 	result := &tool.ToolResult{
 		Type:    tool.ToolResultTypeImage,
@@ -81,40 +81,44 @@ func TestAddToolResult_Image_PopulatesImages(t *testing.T) {
 		Success: true,
 	}
 
-	agent.addToolResultToConversation(call, result)
+	agent.addToolResultToConversation(tc, result)
 
 	msgs := agent.currentConv.Messages
-	require.Len(t, msgs, 2) // 1 user + 1 tool result
+	require.Len(t, msgs, 3) // 1 user + 1 tool result + 1 user image（systemPrompt 为空时不加 system）
 	toolMsg := msgs[1]
-	assert.Equal(t, llm.RoleUser, toolMsg.Role)
-	assert.True(t, toolMsg.ScreenshotAttached, "ScreenshotAttached should be true")
-	require.Len(t, toolMsg.Images, 1, "Images should have 1 entry")
-	assert.Equal(t, dataURI, toolMsg.Images[0].DataURI)
-	assert.Equal(t, "image/jpeg", toolMsg.Images[0].MIMEType)
-	assert.Contains(t, toolMsg.Content, "screenshot captured", "Content should mention screenshot")
+	assert.Equal(t, llm.RoleTool, toolMsg.Role)
+	assert.Equal(t, "call_1", toolMsg.ToolCallID)
+
+	imageMsg := msgs[2]
+	assert.Equal(t, llm.RoleUser, imageMsg.Role)
+	assert.True(t, imageMsg.ScreenshotAttached, "ScreenshotAttached should be true")
+	require.Len(t, imageMsg.Images, 1, "Images should have 1 entry")
+	assert.Equal(t, dataURI, imageMsg.Images[0].DataURI)
+	assert.Equal(t, "image/jpeg", imageMsg.Images[0].MIMEType)
 }
 
-// TestAddToolResult_Text_OriginalBehavior 验证文本工具结果保持原有行为
+// TestAddToolResult_Text_OriginalBehavior 验证文本工具结果走 role=tool 消息
 func TestAddToolResult_Text_OriginalBehavior(t *testing.T) {
 	agent := &Agent{}
 	agent.newConversation()
 	agent.AddUserMessage("查一下薇恩")
 
-	call := &ToolCall{Name: "get_tft_champion", Parameters: json.RawMessage(`{"id":"TFT18_Vayne"}`)}
+	tc := llm.ToolCall{ID: "call_2", Name: "get_tft_champion", Arguments: `{"id":"TFT18_Vayne"}`}
 	result := &tool.ToolResult{
 		Type:    tool.ToolResultTypeText,
 		Text:    "Vayne costs 1 gold",
 		Success: true,
 	}
 
-	agent.addToolResultToConversation(call, result)
+	agent.addToolResultToConversation(tc, result)
 
 	msgs := agent.currentConv.Messages
-	require.Len(t, msgs, 2)
+	require.Len(t, msgs, 2) // user + tool（systemPrompt 为空时不加 system）
 	toolMsg := msgs[1]
+	assert.Equal(t, llm.RoleTool, toolMsg.Role)
+	assert.Equal(t, "call_2", toolMsg.ToolCallID)
 	assert.False(t, toolMsg.ScreenshotAttached, "ScreenshotAttached should be false for text result")
 	assert.Empty(t, toolMsg.Images, "Images should be empty for text result")
-	assert.Contains(t, toolMsg.Content, "tool_call", "Content should contain tool_call JSON")
 	assert.Contains(t, toolMsg.Content, "Vayne costs 1 gold", "Content should contain result text")
 }
 
@@ -123,7 +127,7 @@ func TestAddToolResult_EmptyImage_FallsBackToText(t *testing.T) {
 	agent := &Agent{}
 	agent.newConversation()
 
-	call := &ToolCall{Name: "capture_screenshot"}
+	tc := llm.ToolCall{ID: "call_3", Name: "capture_screenshot"}
 	result := &tool.ToolResult{
 		Type:    tool.ToolResultTypeImage,
 		Image:   "", // 空的 dataURI
@@ -131,15 +135,16 @@ func TestAddToolResult_EmptyImage_FallsBackToText(t *testing.T) {
 		Error:   "screenshot failed",
 	}
 
-	agent.addToolResultToConversation(call, result)
+	agent.addToolResultToConversation(tc, result)
 
 	msgs := agent.currentConv.Messages
-	require.Len(t, msgs, 1)
+	require.Len(t, msgs, 1) // tool（systemPrompt 为空时不加 system）
 	toolMsg := msgs[0]
+	assert.Equal(t, llm.RoleTool, toolMsg.Role)
+	assert.Equal(t, "call_3", toolMsg.ToolCallID)
 	assert.False(t, toolMsg.ScreenshotAttached)
 	assert.Empty(t, toolMsg.Images)
-	// 走文本路径，序列化为 JSON
-	assert.Contains(t, toolMsg.Content, "tool_call")
+	assert.Contains(t, toolMsg.Content, "Error: screenshot failed")
 }
 
 // TestConvertMessages_PassesThroughImages 验证 convertMessages 透传 Images 字段
@@ -188,7 +193,9 @@ func TestConvertMessages_NoImages_EmptySlice(t *testing.T) {
 // TestChatStreamWithTools_NoToolForPlainChat 验证普通聊天直接返回最终答案，不调用工具
 func TestChatStreamWithTools_NoToolForPlainChat(t *testing.T) {
 	mock := &mockLLMProvider{
-		queue: []string{"你好！我是 GameAI，很高兴为你服务。"},
+		queue: []llm.ChatCompletionResponse{
+			{Content: "你好！我是 GameAI，很高兴为你服务。"},
+		},
 	}
 
 	a := &Agent{
@@ -245,9 +252,14 @@ func TestChatStreamWithTools_ExecutesScreenshotThenAnswers(t *testing.T) {
 
 	// LLM 第一次调用返回截图工具请求，第二次返回最终答案
 	mockLLM := &mockLLMProvider{
-		queue: []string{
-			`好的，让我看看你的屏幕。<|ToolCall|>[{"name":"capture_screenshot","parameters":{}}]<|/ToolCall|>`,
-			"我看到你正在玩 TFT，当前有 50 金币，建议拉 8 人口。",
+		queue: []llm.ChatCompletionResponse{
+			{
+				Content: "好的，让我看看你的屏幕。",
+				ToolCalls: []llm.ToolCall{
+					{ID: "call_1", Name: "capture_screenshot", Arguments: "{}"},
+				},
+			},
+			{Content: "我看到你正在玩 TFT，当前有 50 金币，建议拉 8 人口。"},
 		},
 	}
 
@@ -309,9 +321,14 @@ func TestChatStreamWithTools_ScreenshotFailure_ContinuesGracefully(t *testing.T)
 
 	// LLM 请求截图 → 工具失败 → LLM 给出文字回答
 	mockLLM := &mockLLMProvider{
-		queue: []string{
-			`让我截图。<|ToolCall|>[{"name":"capture_screenshot","parameters":{}}]<|/ToolCall|>`,
-			"抱歉，截图失败了，但我可以告诉你一般性的建议。",
+		queue: []llm.ChatCompletionResponse{
+			{
+				Content: "让我截图。",
+				ToolCalls: []llm.ToolCall{
+					{ID: "call_2", Name: "capture_screenshot", Arguments: "{}"},
+				},
+			},
+			{Content: "抱歉，截图失败了，但我可以告诉你一般性的建议。"},
 		},
 	}
 
@@ -359,10 +376,10 @@ func TestSystemPrompt_ContainsScreenshotGuidance(t *testing.T) {
 
 	// 验证关键内容
 	assert.Contains(t, prompt, "capture_screenshot")
-	assert.Contains(t, prompt, "何时使用 capture_screenshot")
 	assert.Contains(t, prompt, "看看屏幕")
-	assert.Contains(t, prompt, "何时不使用 capture_screenshot")
+	assert.Contains(t, prompt, "现在应该怎么做")
 	assert.Contains(t, prompt, "普通聊天")
+	assert.Contains(t, prompt, "不需要调用")
 }
 
 // TestSystemPrompt_NoTools_NoToolsSection 验证没有工具时不添加工具段
@@ -391,11 +408,15 @@ func TestChatStreamWithTools_MaxToolCalls(t *testing.T) {
 
 	// LLM 每次都返回工具调用（无限循环场景）
 	// 注意工具名必须与 mockScreenshot.Name() 一致
-	toolCallResponse := `让我截图。<|ToolCall|>[{"name":"capture_screenshot","parameters":{}}]<|/ToolCall|>`
 	initialQueueSize := 10
-	responses := make([]string, initialQueueSize) // 远超过 maxToolCalls=5
+	responses := make([]llm.ChatCompletionResponse, initialQueueSize) // 远超过 maxToolCalls=5
 	for i := range responses {
-		responses[i] = toolCallResponse
+		responses[i] = llm.ChatCompletionResponse{
+			Content: "让我截图。",
+			ToolCalls: []llm.ToolCall{
+				{ID: "call_max", Name: "capture_screenshot", Arguments: "{}"},
+			},
+		}
 	}
 	mockLLM := &mockLLMProvider{queue: responses}
 
@@ -434,13 +455,11 @@ func TestAddToolResult_NilResult_NoPanic(t *testing.T) {
 	agent := &Agent{}
 	agent.newConversation()
 
-	call := &ToolCall{Name: "test"}
+	tc := llm.ToolCall{ID: "call_nil", Name: "test"}
 
 	// result 为 nil 不应 panic
 	assert.NotPanics(t, func() {
-		// 直接测试 nil 路径需要小心，因为 addToolResultToConversation 会访问 result.Type
-		// 这个测试验证当 result 不为 nil 但字段为空时的行为
-		agent.addToolResultToConversation(call, &tool.ToolResult{})
+		agent.addToolResultToConversation(tc, nil)
 	})
 }
 

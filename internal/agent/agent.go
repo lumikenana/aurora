@@ -11,8 +11,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -39,6 +37,10 @@ type Message struct {
 	// convertMessages 会透传到 llm.ChatMessage.Images。
 	// json:"-" 避免序列化到对话历史 JSON（图片数据太大）。
 	Images []llm.ImageContent `json:"-"`
+	// ToolCalls assistant 消息携带的工具调用请求（OpenAI function calling）
+	ToolCalls []llm.ToolCall `json:"tool_calls,omitempty"`
+	// ToolCallID 工具结果消息关联的工具调用 ID（role=tool 时必填）
+	ToolCallID string `json:"tool_call_id,omitempty"`
 }
 
 // ChatOptions 单次 LLM 请求的附加选项
@@ -347,7 +349,9 @@ func (a *Agent) ChatStream(ctx context.Context) (<-chan llm.StreamChunk, errors.
 //   - ExtraSystemPrompt 只附加到本次请求的 system 消息副本，不写入对话历史
 //   - 同一 user turn 内的工具循环多次调用都带同一份 opts（GameContext 不变）
 //   - opts 为零值时等价于 Chat(ctx)
-func (a *Agent) chatWithOptions(ctx context.Context, opts ChatOptions) (string, errors.AppError) {
+//
+// 返回：content（文本回复）、toolCalls（模型请求的工具调用，可能为空）、err
+func (a *Agent) chatWithOptions(ctx context.Context, opts ChatOptions) (string, []llm.ToolCall, errors.AppError) {
 	a.mu.RLock()
 	messages := a.convertMessages()
 	a.mu.RUnlock()
@@ -373,25 +377,44 @@ func (a *Agent) chatWithOptions(ctx context.Context, opts ChatOptions) (string, 
 		}
 	}
 
+	// 构建请求：如果 registry 有工具，传入 OpenAI function calling 原生格式
 	req := llm.ChatCompletionRequest{
 		Messages:    messages,
 		Temperature: 0.7,
 		Stream:      false,
 	}
+	if a.toolRegistry != nil && a.toolRegistry.Count() > 0 {
+		req.Tools = a.buildToolDefs()
+	}
 
 	resp, err := a.llmProvider.ChatCompletion(ctx, req)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	// 注意：chatWithOptions 不把 assistant 回复写入对话历史。
 	// 历史写入由调用方（streamFinalAnswer / ChatWithTools）负责，
 	// 这样 chatStreamWithTools 的工具循环可以在"最终答案"确定时一次性写入。
-	return resp.Content, nil
+	return resp.Content, resp.ToolCalls, nil
+}
+
+// buildToolDefs 把 registry 中的工具转为 OpenAI function calling 格式的 ToolDef 列表
+func (a *Agent) buildToolDefs() []llm.ToolDef {
+	tools := a.toolRegistry.ListTools()
+	defs := make([]llm.ToolDef, 0, len(tools))
+	for _, t := range tools {
+		defs = append(defs, llm.ToolDef{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Parameters:  t.InputSchema(),
+		})
+	}
+	return defs
 }
 
 // convertMessages 转换为 LLM 请求消息格式
 // Phase 17-B：透传 Images 字段（工具调用返回的截图等多模态内容）
+// Phase 19-A：透传 ToolCalls / ToolCallID（OpenAI function calling 原生格式）
 func (a *Agent) convertMessages() []llm.ChatMessage {
 	if a.currentConv == nil {
 		return nil
@@ -400,9 +423,11 @@ func (a *Agent) convertMessages() []llm.ChatMessage {
 	result := make([]llm.ChatMessage, len(a.currentConv.Messages))
 	for i, msg := range a.currentConv.Messages {
 		result[i] = llm.ChatMessage{
-			Role:    msg.Role,
-			Content: msg.Content,
-			Images:  msg.Images, // Phase 17-B: 透传图片数据（截图等）
+			Role:       msg.Role,
+			Content:    msg.Content,
+			Images:     msg.Images,       // Phase 17-B: 透传图片数据（截图等）
+			ToolCalls:  msg.ToolCalls,    // Phase 19-A: assistant 工具调用请求
+			ToolCallID: msg.ToolCallID,   // Phase 19-A: tool 结果消息关联
 		}
 	}
 	return result
@@ -443,12 +468,13 @@ func (a *Agent) onUserInput(in input.UserInput) {
 // chatStreamWithTools 执行工具循环，最终答案通过事件推送到前端
 // Phase 17-B 核心方法：打通 "听 → 想 → 看 → 回答 → 说" 闭环
 // Phase 18-A：接受 ChatOptions，把 ExtraSystemPrompt 注入每轮 LLM 请求
+// Phase 19-A：切换到 OpenAI 原生 function calling（不再解析 <|ToolCall|> 标记）
 //
 //	（不修改对话历史；同一 user turn 内的工具循环迭代共享同一份 opts）
 //
 // 流程：
-//  1. 非流式 LLM 调用（带 ExtraSystemPrompt）→ 检查是否需要工具
-//  2. 如果需要工具 → 执行 → 把结果加入对话 → 重复
+//  1. 非流式 LLM 调用（带 ExtraSystemPrompt + tools）→ 检查是否需要工具
+//  2. 如果需要工具 → 执行 → 把结果以 role=tool 消息加入对话 → 重复
 //  3. 如果不需要工具 → 这是最终答案 → 通过事件模拟流式推送
 //  4. 调用 postResponseHook（触发 TTS）
 //
@@ -460,7 +486,7 @@ func (a *Agent) chatStreamWithTools(ctx context.Context, opts ChatOptions) {
 
 	for toolCallsMade := 0; toolCallsMade < maxToolCalls; toolCallsMade++ {
 		// 每轮 LLM 调用都带上 ExtraSystemPrompt（同一 user turn 内 GameContext 不变）
-		resp, err := a.chatWithOptions(ctx, opts)
+		content, toolCalls, err := a.chatWithOptions(ctx, opts)
 		if err != nil {
 			log.Errorf("LLM call failed in tool loop: %v", err)
 			emitEvent("llmChunk", "[错误] "+err.Error())
@@ -472,33 +498,38 @@ func (a *Agent) chatStreamWithTools(ctx context.Context, opts ChatOptions) {
 			return
 		}
 
-		toolCall := parseToolCall(resp)
-		if toolCall == nil {
+		if len(toolCalls) == 0 {
 			// 没有工具调用 → 这是最终答案 → 模拟流式推送
 			// streamFinalAnswer 内部会写入历史（AddAssistantMessage）
-			a.streamFinalAnswer(resp)
+			a.streamFinalAnswer(content)
 			return
 		}
 
 		// 中间工具调用响应写入历史，让下一轮 LLM 看到"我刚才请求了什么工具"
 		// （chatWithOptions 故意不写历史，避免最终答案被 streamFinalAnswer 重复写入）
-		a.AddAssistantMessage(resp)
+		a.addAssistantToolCallMessage(content, toolCalls)
 
-		// 执行工具（带超时）
-		log.Debugf("Executing tool: %s (call %d/%d)", toolCall.Name, toolCallsMade+1, maxToolCalls)
-		toolCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		result, err := a.executeTool(toolCtx, toolCall)
-		cancel()
+		// 执行每个工具（带超时）
+		for _, tc := range toolCalls {
+			log.Debugf("Executing tool: %s (call %d/%d)", tc.Name, toolCallsMade+1, maxToolCalls)
+			toolCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			result, execErr := a.executeTool(toolCtx, &ToolCall{
+				ID:         tc.ID,
+				Name:       tc.Name,
+				Parameters: json.RawMessage(tc.Arguments),
+			})
+			cancel()
 
-		if err != nil {
-			log.Errorf("Tool %s failed: %v", toolCall.Name, err)
-			// 工具失败仍把错误结果加入对话，让 LLM 知道发生了什么
-		} else {
-			log.Debugf("Tool %s executed successfully, result type: %v", toolCall.Name, result.Type)
+			if execErr != nil {
+				log.Errorf("Tool %s failed: %v", tc.Name, execErr)
+				// 工具失败仍把错误结果加入对话，让 LLM 知道发生了什么
+			} else {
+				log.Debugf("Tool %s executed successfully, result type: %v", tc.Name, result.Type)
+			}
+
+			// 把工具结果加入对话（role=tool 消息，图片结果会紧跟 user message）
+			a.addToolResultToConversation(tc, result)
 		}
-
-		// 把工具结果加入对话（图片结果会填充 Message.Images）
-		a.addToolResultToConversation(toolCall, result)
 	}
 
 	// 达到最大工具调用次数
@@ -508,6 +539,26 @@ func (a *Agent) chatStreamWithTools(ctx context.Context, opts ChatOptions) {
 	if a.postResponseHook != nil {
 		a.postResponseHook("")
 	}
+}
+
+// addAssistantToolCallMessage 把 assistant 的工具调用请求写入对话历史
+//
+// OpenAI function calling 协议要求：assistant 消息带 tool_calls 后，
+// 后续必须紧跟对应的 role=tool 消息。
+func (a *Agent) addAssistantToolCallMessage(content string, toolCalls []llm.ToolCall) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.currentConv == nil {
+		return
+	}
+
+	// 转换为 llm.ToolCall 列表（已经是了，直接用）
+	a.currentConv.Messages = append(a.currentConv.Messages, Message{
+		Role:      llm.RoleAssistant,
+		Content:   content,
+		ToolCalls: toolCalls,
+	})
 }
 
 // streamFinalAnswer 把最终答案通过事件模拟流式推送到前端
@@ -703,56 +754,53 @@ func (a *Agent) prepareGameOptions(ctx context.Context, userInput string) ChatOp
 	return ChatOptions{ExtraSystemPrompt: summary}
 }
 
-// ToolCall 工具调用请求
+// ToolCall 工具调用请求（OpenAI function calling 原生格式）
 type ToolCall struct {
-	Name       string          `json:"name"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
 	Parameters json.RawMessage `json:"parameters"`
 }
 
-// buildSystemPromptWithTools 构建包含工具定义的系统提示词
-// Phase 17-B：增加 capture_screenshot 使用时机指导，让 LLM 知道何时该截图
+// buildSystemPromptWithTools 构建包含工具使用指导的系统提示词
+// Phase 19-A：原生 function calling 下，工具定义已通过 API tools 参数传递，
+// system prompt 只保留截图使用时机等语义指导（模型需要知道"为什么"要截图）
 func buildSystemPromptWithTools(basePrompt string, registry *tool.ToolRegistry) string {
 	if registry == nil || registry.Count() == 0 {
 		return basePrompt
 	}
 
-	var toolsSection strings.Builder
-	toolsSection.WriteString("\n\n你可以使用以下工具来获取信息：\n\n")
-
+	// 检查是否有截图工具
+	hasScreenshot := false
 	for _, t := range registry.ListTools() {
-		toolsSection.WriteString(fmt.Sprintf("- **%s**: %s\n", t.Name(), t.Description()))
-		toolsSection.WriteString(fmt.Sprintf("  输入参数: %s\n", t.InputSchema()))
+		if t.Name() == "capture_screenshot" {
+			hasScreenshot = true
+			break
+		}
 	}
 
-	toolsSection.WriteString(`
-当你需要使用工具获取信息时，请按照以下格式回应：
+	if !hasScreenshot {
+		return basePrompt
+	}
 
-<|ToolCall|>[{"name": "tool_name", "parameters": {}}]<|/ToolCall|>
+	// 只保留截图使用时机指导（不重复工具定义，避免浪费 token）
+	screenshotGuidance := `
 
-注意：
-- 只在你需要获取额外信息时才调用工具
-- 如果不需要工具，请直接给出答案
-- 一次只调用一个工具
-- 参数必须是有效的 JSON 格式
+**关于 capture_screenshot 工具**：
+- 当用户询问"看看屏幕"、"帮我看看"、"看看现在"等视觉相关问题时调用
+- 当用户问"现在应该怎么做"、"接下来怎么走"、"这个界面什么意思"等需要看到画面的问题时调用
+- 当用户描述当前游戏/应用界面并询问含义时调用
+- 普通聊天（"你好"、"你是谁"、"谢谢"）不需要调用
+- 不涉及当前画面的抽象问题或知识问答不需要调用
+- 已经看过当前画面且用户没有要求重新查看的追问不需要调用
+`
 
-**何时使用 capture_screenshot**：
-- 用户询问"看看屏幕"、"帮我看看"、"看看现在"等视觉相关问题
-- 用户问"现在应该怎么做"、"接下来怎么走"、"这个界面什么意思"等需要看到画面的问题
-- 用户描述当前游戏/应用界面并询问含义
-- 任何需要看到用户当前屏幕才能回答的问题
-
-**何时不使用 capture_screenshot**：
-- 普通聊天（"你好"、"你是谁"、"谢谢"）
-- 解释性文字问题（"解释一下"、"上一句什么意思"）
-- 不涉及当前画面的抽象问题或知识问答
-- 已经看过当前画面且用户没有要求重新查看的追问
-`)
-
-	return basePrompt + toolsSection.String()
+	return basePrompt + screenshotGuidance
 }
 
-// ChatWithTools 执行 Agent Loop 处理工具调用
+// ChatWithTools 执行 Agent Loop 处理工具调用（非流式路径）
 // 流程: 用户提问 → LLM 判断是否需要工具 → 执行工具 → 结果加入上下文 → LLM 回答
+//
+// Phase 19-A：切换到 OpenAI function calling 原生格式（不再解析 <|ToolCall|> 标记）
 func (a *Agent) ChatWithTools(ctx context.Context) (string, errors.AppError) {
 	maxToolCalls := 5 // 防止无限循环
 	toolCallsMade := 0
@@ -763,37 +811,42 @@ func (a *Agent) ChatWithTools(ctx context.Context) (string, errors.AppError) {
 			return "", err
 		}
 
-		// Get response from LLM
-		resp, err := a.Chat(ctx)
+		// Get response from LLM（带 tools 参数）
+		content, toolCalls, err := a.chatWithOptions(ctx, ChatOptions{})
 		if err != nil {
 			return "", err
 		}
 
-		// Check if response contains tool call
-		toolCall := parseToolCall(resp)
-		if toolCall == nil {
-			// No tool call, return final answer
-			return resp, nil
+		// No tool call, return final answer
+		if len(toolCalls) == 0 {
+			return content, nil
 		}
 
-		toolCallsMade++
-		log.Debugf("LLM requested tool call: %s", toolCall.Name)
+		// 写入 assistant tool_calls 消息
+		a.addAssistantToolCallMessage(content, toolCalls)
 
-		// Execute tool with timeout
-		toolCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
+		for _, tc := range toolCalls {
+			toolCallsMade++
+			log.Debugf("LLM requested tool call: %s", tc.Name)
 
-		result, err := a.executeTool(toolCtx, toolCall)
-		if err != nil {
-			// Add error result to conversation and continue
-			a.addToolResultToConversation(toolCall, result)
-			log.Errorf("Tool execution failed: %v", err)
-			continue
+			// Execute tool with timeout
+			toolCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			result, execErr := a.executeTool(toolCtx, &ToolCall{
+				ID:         tc.ID,
+				Name:       tc.Name,
+				Parameters: json.RawMessage(tc.Arguments),
+			})
+			cancel()
+
+			if execErr != nil {
+				log.Errorf("Tool execution failed: %v", execErr)
+			} else {
+				log.Debugf("Tool %s executed successfully, result type: %v", tc.Name, result.Type)
+			}
+
+			// Add tool result to conversation
+			a.addToolResultToConversation(tc, result)
 		}
-
-		// Add tool result to conversation
-		a.addToolResultToConversation(toolCall, result)
-		log.Debugf("Tool %s executed successfully, result type: %v", toolCall.Name, result.Type)
 
 		// Loop back to send augmented context to LLM
 	}
@@ -814,16 +867,41 @@ func (a *Agent) executeTool(ctx context.Context, call *ToolCall) (*tool.ToolResu
 }
 
 // addToolResultToConversation 将工具结果添加到对话
-// Phase 17-B：图片类型结果填充 Message.Images 字段，让下次 LLM 调用能看到截图
-func (a *Agent) addToolResultToConversation(call *ToolCall, result *tool.ToolResult) {
+// Phase 19-A：切换到 OpenAI function calling 原生格式
+//   - 文本/JSON 结果 → role=tool 消息（带 tool_call_id）
+//   - 图片结果 → role=tool 消息（文本说明）+ user message with Images（多模态）
+//
+// OpenAI 协议要求：assistant 带 tool_calls 的消息后，必须紧跟对应的 role=tool 消息。
+func (a *Agent) addToolResultToConversation(tc llm.ToolCall, result *tool.ToolResult) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	// 图片结果：填充 Images 字段，让下次 LLM 调用能通过 llm.ChatMessage.Images 看到截图
+	if a.currentConv == nil {
+		return
+	}
+
+	// 防御：result 为 nil 时返回错误文本
+	if result == nil {
+		result = &tool.ToolResult{
+			Type:    tool.ToolResultTypeText,
+			Text:    "Tool returned nil result",
+			Success: false,
+			Error:   "nil result",
+		}
+	}
+
+	// 图片结果：先写 role=tool 消息（告知 tool 完成），再写 user message with Images
 	if result.Type == tool.ToolResultTypeImage && result.Image != "" {
+		// 第一条：tool 结果消息（纯文本）
+		a.currentConv.Messages = append(a.currentConv.Messages, Message{
+			Role:       llm.RoleTool,
+			Content:    "Screenshot captured. Image is attached in the following message.",
+			ToolCallID: tc.ID,
+		})
+		// 第二条：user message with 图片（多模态）
 		a.currentConv.Messages = append(a.currentConv.Messages, Message{
 			Role:    llm.RoleUser,
-			Content: "[Tool result: screenshot captured. See attached image.]",
+			Content: "[Screenshot from capture_screenshot tool]",
 			Images: []llm.ImageContent{
 				{DataURI: result.Image, MIMEType: "image/jpeg"},
 			},
@@ -832,44 +910,20 @@ func (a *Agent) addToolResultToConversation(call *ToolCall, result *tool.ToolRes
 		return
 	}
 
-	// 文本/JSON 结果：原有逻辑（序列化为 JSON 作为 user message）
-	resultJSON, _ := json.Marshal(map[string]interface{}{
-		"tool_call": call,
-		"result":    result,
-	})
+	// 文本/JSON 结果：role=tool 消息
+	content := result.Text
+	if !result.Success {
+		content = "Error: " + result.Error
+	} else if result.Data != nil {
+		// JSON 结构化数据：直接序列化
+		content = string(result.Data)
+	}
 
 	a.currentConv.Messages = append(a.currentConv.Messages, Message{
-		Role:    llm.RoleUser,
-		Content: string(resultJSON),
+		Role:       llm.RoleTool,
+		Content:    content,
+		ToolCallID: tc.ID,
 	})
-}
-
-// parseToolCall 从 LLM 响应解析工具调用
-// Simple parsing looking for <|ToolCall|>...<|/ToolCall|>
-func parseToolCall(response string) *ToolCall {
-	startMarker := "<|ToolCall|>"
-	endMarker := "<|/ToolCall|>"
-
-	start := strings.Index(response, startMarker)
-	if start == -1 {
-		return nil
-	}
-
-	end := strings.Index(response[start:], endMarker)
-	if end == -1 {
-		return nil
-	}
-
-	jsonContent := strings.TrimSpace(response[start+len(startMarker) : start+end])
-	var calls []ToolCall
-	err := json.Unmarshal([]byte(jsonContent), &calls)
-	if err != nil || len(calls) == 0 {
-		log.Debugf("Failed to parse tool call: %v", err)
-		return nil
-	}
-
-	// For simplicity, handle just the first tool call
-	return &calls[0]
 }
 
 // 默认系统提示词

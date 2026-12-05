@@ -17,6 +17,8 @@ const (
 	RoleUser Role = "user"
 	// RoleAssistant AI 助手回复
 	RoleAssistant Role = "assistant"
+	// RoleTool 工具调用结果消息（OpenAI function calling 原生格式）
+	RoleTool Role = "tool"
 )
 
 // ImageContent 图片输入（多模态）
@@ -27,12 +29,36 @@ type ImageContent struct {
 	MIMEType string `json:"mime_type,omitempty"`
 }
 
+// ToolDef 工具定义（OpenAI function calling 格式）
+type ToolDef struct {
+	// Name 工具名称（唯一标识）
+	Name string `json:"name"`
+	// Description 工具描述，供 LLM 判断何时调用
+	Description string `json:"description"`
+	// Parameters JSON Schema 格式的输入参数定义（原始 JSON 字符串）
+	Parameters string `json:"parameters"`
+}
+
+// ToolCall 模型返回的工具调用请求
+type ToolCall struct {
+	// ID 工具调用唯一标识（由模型生成，如 "call_abc123"）
+	ID string `json:"id"`
+	// Name 被调用的工具名
+	Name string `json:"name"`
+	// Arguments 工具参数 JSON 字符串
+	Arguments string `json:"arguments"`
+}
+
 // ChatMessage 单条对话消息
 type ChatMessage struct {
 	Role    Role           `json:"role"`
 	Content string         `json:"content"`
 	// Images 多模态图片输入，仅随本次请求发送，不影响纯文本路径
 	Images []ImageContent `json:"images,omitempty"`
+	// ToolCalls assistant 消息携带的工具调用请求（role=assistant 时使用）
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	// ToolCallID 工具结果消息关联的工具调用 ID（role=tool 时必填）
+	ToolCallID string `json:"tool_call_id,omitempty"`
 }
 
 // ChatCompletionRequest 聊天补全请求
@@ -45,6 +71,8 @@ type ChatCompletionRequest struct {
 	PresencePenalty  float32        `json:"presence_penalty,omitempty"`
 	FrequencyPenalty float32        `json:"frequency_penalty,omitempty"`
 	Stream           bool           `json:"stream"`
+	// Tools 可用工具列表（OpenAI function calling 原生格式）
+	Tools []ToolDef `json:"tools,omitempty"`
 }
 
 // TokenUsage Token 使用统计
@@ -59,14 +87,18 @@ type ChatCompletionResponse struct {
 	ID      string        `json:"id"`
 	Model   string        `json:"model"`
 	Content string        `json:"content"`
-	Usage   TokenUsage    `json:"usage"`
+	// ToolCalls 模型返回的工具调用请求（Content 可能为空）
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	Usage     TokenUsage `json:"usage"`
 }
 
 // StreamChunk 流式响应块
 type StreamChunk struct {
-	ID        string `json:"id"`
-	Content   string `json:"content"`
-	Finished  bool   `json:"finished"`
+	ID        string     `json:"id"`
+	Content   string     `json:"content"`
+	Finished  bool       `json:"finished"`
+	// ToolCalls 聚合后的工具调用（仅在 Finished=true 时有效）
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
 	Usage     TokenUsage `json:"usage,omitempty"`
 }
 

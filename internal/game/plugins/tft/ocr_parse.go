@@ -231,6 +231,28 @@ func parseBoardCellText(text string) (string, int, []string, bool) {
 		return "", 0, nil, false
 	}
 
+	// 预提取 ★N 星级（如 "Vayne ★2 | IE" 或 "Vayne★2 | IE"）
+	// OCR 有时把星级嵌在名称里（"Vayne ★2"），需要先剥离
+	preStar := 0
+	const starChar = "★" // U+2605, 3-byte UTF-8
+	if starIdx := strings.Index(text, starChar); starIdx >= 0 {
+		afterStar := text[starIdx+len(starChar):]
+		if n, ok := parseStar(afterStar); ok {
+			preStar = n
+			// 剥离 ★ 及其后紧跟的数字（允许中间有空格，如 "★ 2"）
+			endIdx := starIdx + len(starChar)
+			for endIdx < len(text) {
+				c := text[endIdx]
+				if c == ' ' || (c >= '0' && c <= '9') {
+					endIdx++
+				} else {
+					break
+				}
+			}
+			text = normalizeWhitespace(text[:starIdx] + text[endIdx:])
+		}
+	}
+
 	// 按 '|' 分割多段
 	parts := strings.Split(text, "|")
 	for i := range parts {
@@ -249,12 +271,16 @@ func parseBoardCellText(text string) (string, int, []string, bool) {
 	case 0:
 		return "", 0, nil, false
 	case 1:
-		// 只有名称 → 星级 1，无装备
+		// 只有名称 → 星级用预提取的（默认 1），无装备
 		name, ok := parseChampionName(nonEmpty[0])
 		if !ok {
 			return "", 0, nil, false
 		}
-		return name, 1, []string{}, true
+		star := 1
+		if preStar > 0 {
+			star = preStar
+		}
+		return name, star, []string{}, true
 	case 2:
 		// 名称 + 星级 或者 名称 + 装备（一行装备）
 		name, ok := parseChampionName(nonEmpty[0])
@@ -263,12 +289,16 @@ func parseBoardCellText(text string) (string, int, []string, bool) {
 		}
 		// 尝试解析第二部分为星级
 		if star, ok := parseStar(nonEmpty[1]); ok {
-			// 名称 + 星级 → 无装备
+			// 显式星级优先于预提取的 ★N
 			return name, star, []string{}, true
 		}
 		// 第二部分不是星级 → 当作装备列表（用 '/' 分割）
 		items := splitItems(nonEmpty[1])
-		return name, 1, items, true
+		star := 1
+		if preStar > 0 {
+			star = preStar
+		}
+		return name, star, items, true
 	default:
 		// 名称 + 星级 + 装备
 		name, ok := parseChampionName(nonEmpty[0])
@@ -277,12 +307,16 @@ func parseBoardCellText(text string) (string, int, []string, bool) {
 		}
 		star, ok := parseStar(nonEmpty[1])
 		if !ok {
-			// 第二部分不是星级 → 当作装备，星级默认为 1
+			// 第二部分不是星级 → 当作装备，星级用预提取的（默认 1）
 			items := splitItems(strings.Join(nonEmpty[1:], " "))
-			return name, 1, items, true
+			star := 1
+			if preStar > 0 {
+				star = preStar
+			}
+			return name, star, items, true
 		}
-		// 第三部分是装备
-		items := splitItems(nonEmpty[2])
+		// 第三段及之后都是装备（"IE | Rageblade" → ["IE", "Rageblade"]）
+		items := splitItems(strings.Join(nonEmpty[2:], " "))
 		return name, star, items, true
 	}
 }

@@ -222,7 +222,7 @@ func TestCanonicalizeTFTID(t *testing.T) {
 		want       string
 	}{
 		{"TFT18_InfinityEdge", "TFT18", "TFT18_InfinityEdge"},
-		{"tft18_infinityedge", "TFT18", "TFT18_Infinityedge"}, // case-insensitive prefix match
+		{"tft18_infinityedge", "TFT18", "TFT18_infinityedge"}, // case-insensitive prefix match; suffix preserved as-is
 		{"TFT17_InfinityEdge", "TFT18", UnknownID}, // wrong set
 		{"TFT_Infinity", "TFT18", UnknownID},        // no underscore after prefix
 	}

@@ -135,18 +135,17 @@ func (n *ItemIDNormalizer) Normalize(name string) string {
 // 当 TFTOCRProvider 能从 GameContext.CommonData.Version 拿到完整 patch 版本（如 "16.17.1"），
 // 可以调用此方法做完整 KB 模糊匹配，比仅本地别名有更高命中率。
 //
-// 匹配规则：
-//  - patch 必须存在于 KB → 否则 Unknown
-//  - 模糊匹配名称，最多返回 1 条 → 命中返回 ID
-//  - 0 条或多≥2 条 → Unknown（不猜测）
-//  - 命中的 ID 必须前缀匹配 n.setKey → 否则 Unknown（set 隔离）
+// 匹配规则（KB 优先，Set 隔离）：
+//  - 已经是 TFT ID → 验证 setKey 前缀
+//  - repo 非空时：KB 查询优先
+//    - 命中 1 条 → 验证 setKey 前缀 → 正确返回 / wrong set → Unknown（不 fallback 别名表）
+//    - 命中 0 条 → fallback 到本地别名表
+//    - 命中 ≥2 条 → Unknown（不猜测）
+//  - repo 为空时：fallback 到 Normalize（本地别名表）
 func (n *ItemIDNormalizer) ResolveWithPatch(ctx context.Context, fullPatch string, name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return UnknownID
-	}
-	if n.repo == nil {
-		return n.Normalize(name)
 	}
 
 	// 1. 已经是 TFT ID → 验证 setKey 前缀
@@ -154,23 +153,21 @@ func (n *ItemIDNormalizer) ResolveWithPatch(ctx context.Context, fullPatch strin
 		return canonicalizeTFTID(name, n.setKey)
 	}
 
-	// 2. 本地别名命中 → 返回
-	if id, ok := n.aliases[strings.ToLower(name)]; ok {
-		return id
+	// repo 为空 → 完全走本地别名表
+	if n.repo == nil {
+		return n.Normalize(name)
 	}
 
-	// 3. KB 模糊查询
+	// 2. KB 模糊查询
 	items, err := n.repo.ListItems(ctx, fullPatch)
 	if err != nil {
-		log.Debugf("ItemIDNormalizer: KB list items failed: %v → return Unknown", err)
-		return UnknownID
+		log.Debugf("ItemIDNormalizer: KB list items failed: %v → fallback to aliases", err)
+		return n.Normalize(name)
 	}
 
-	// 小写输入用于匹配
 	inputLower := strings.ToLower(name)
 	var candidates []knowledge.Item
 	for _, it := range items {
-		// 匹配小写 name
 		if strings.Contains(strings.ToLower(it.Name), inputLower) {
 			candidates = append(candidates, it)
 		}
@@ -178,7 +175,8 @@ func (n *ItemIDNormalizer) ResolveWithPatch(ctx context.Context, fullPatch strin
 
 	switch len(candidates) {
 	case 0:
-		return UnknownID
+		// KB 没命中 → fallback 到本地别名表（处理中文别名等 KB 不覆盖的情况）
+		return n.Normalize(name)
 	case 1:
 		// 验证前缀匹配当前 setKey（"TFT18"）
 		id := candidates[0].ID
@@ -188,6 +186,8 @@ func (n *ItemIDNormalizer) ResolveWithPatch(ctx context.Context, fullPatch strin
 				return canonical
 			}
 		}
+		// KB 命中但 wrong set → 不 fallback 别名表，返回 Unknown（Set 隔离）
+		log.Debugf("ItemIDNormalizer: KB hit %q but wrong set (id=%q, setKey=%q) → Unknown", name, id, n.setKey)
 		return UnknownID
 	default:
 		// 多个候选 → 不猜，返回 Unknown

@@ -219,6 +219,10 @@ func isTFTID(s string) bool {
 // 如果 patch 前缀与当前 patch 不一致，返回 Unknown（防止跨 patch 误识别）
 // 例如：当前 patch = "TFT18"，输入 "TFT17_Vayne" → "Unknown"
 // （同英雄跨 Set 表现可能完全不同，不能复用 ID）
+//
+// 前缀匹配时，用 currentPatch 的写法规范化 prefix（大小写不敏感匹配，
+// 但返回值用 currentPatch 的大小写）。后续部分原样保留，不猜测大小写。
+// 例如：currentPatch="TFT18", input="tft18_vayne" → "TFT18_vayne"
 func canonicalizeTFTID(id, currentPatch string) string {
 	idx := strings.Index(id, "_")
 	if idx <= 0 {
@@ -229,7 +233,8 @@ func canonicalizeTFTID(id, currentPatch string) string {
 	if !strings.EqualFold(prefix, currentPatch) {
 		return UnknownID
 	}
-	return id
+	// 用 currentPatch 的写法规范化 prefix
+	return currentPatch + id[idx:]
 }
 
 // defaultChampionAliases 默认英雄别名表（Set 18 占位）

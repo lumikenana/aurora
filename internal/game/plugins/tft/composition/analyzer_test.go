@@ -701,7 +701,7 @@ func TestAnalyze_CacheMiss_WhenBoardChanges(t *testing.T) {
 	a := NewAnalyzer()
 	out1 := a.Analyze(g1)
 	out2 := a.Analyze(g2)
-	assert.NotEqual(t, out1.GeneratedAt, out2.GeneratedAt, "fingerprint 变化 → cache miss → 重新分析")
+	// 用内容验证缓存失效（不依赖 time.Now() 精度）
 	assert.Equal(t, "TFT18_Vayne", out1.ActiveChampions[0].ID)
 	assert.Equal(t, "TFT18_Ahri", out2.ActiveChampions[0].ID)
 }

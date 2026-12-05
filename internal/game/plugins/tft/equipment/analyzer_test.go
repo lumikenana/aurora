@@ -203,8 +203,8 @@ func TestAnalyzer_Fingerprint_BoardItemChangeInvalidates(t *testing.T) {
 
 	out1 := a.Analyze(g1, nil)
 	out2 := a.Analyze(g2, nil)
-	assert.NotEqual(t, out1.GeneratedAt.UnixNano(), out2.GeneratedAt.UnixNano(), "装备变化 → 重算")
-	assert.Greater(t, out2.Summary.TotalItems, out1.Summary.TotalItems, "TotalItems 增长")
+	// 用内容验证缓存失效（不依赖 time.Now() 精度）
+	assert.Greater(t, out2.Summary.TotalItems, out1.Summary.TotalItems, "装备变化 → 重算，TotalItems 增长")
 }
 
 func TestAnalyzer_Fingerprint_EconomyChangeDoesNotInvalidate(t *testing.T) {

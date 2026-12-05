@@ -26,8 +26,8 @@ import (
 type capturingLLMProvider struct {
 	mu       sync.Mutex
 	requests []llm.ChatCompletionRequest
-	// 按顺序返回的响应队列（Content）
-	responses []string
+	// 按顺序返回的响应队列
+	responses []llm.ChatCompletionResponse
 }
 
 func (c *capturingLLMProvider) Name() string       { return "capturing-mock" }
@@ -39,11 +39,11 @@ func (c *capturingLLMProvider) ChatCompletion(_ context.Context, req llm.ChatCom
 	idx := len(c.requests) - 1
 	c.mu.Unlock()
 
-	content := ""
+	resp := &llm.ChatCompletionResponse{}
 	if idx < len(c.responses) {
-		content = c.responses[idx]
+		*resp = c.responses[idx]
 	}
-	return &llm.ChatCompletionResponse{Content: content}, nil
+	return resp, nil
 }
 
 func (c *capturingLLMProvider) ChatCompletionStream(_ context.Context, _ llm.ChatCompletionRequest) (<-chan llm.StreamChunk, errors.AppError) {
@@ -116,13 +116,13 @@ func newManagerWithPlugin(t *testing.T, plugin game.GamePlugin) *game.Manager {
 // TestChatWithOptions_ExtraSystemPromptAppended 验证 chatWithOptions 把 ExtraSystemPrompt
 // 正确附加到 system 消息，且不改对话历史
 func TestChatWithOptions_ExtraSystemPromptAppended(t *testing.T) {
-	capLLM := &capturingLLMProvider{responses: []string{"final answer"}}
+	capLLM := &capturingLLMProvider{responses: []llm.ChatCompletionResponse{{Content: "final answer"}}}
 	a := &Agent{llmProvider: capLLM}
 	a.newConversation()
 	a.AddUserMessage("帮我看看棋盘")
 
 	// 调用 chatWithOptions 注入 ExtraSystemPrompt
-	resp, err := a.chatWithOptions(context.Background(), ChatOptions{
+	resp, _, err := a.chatWithOptions(context.Background(), ChatOptions{
 		ExtraSystemPrompt: "## GameContext\n当前金币=100",
 	})
 	require.NoError(t, err)
@@ -154,12 +154,12 @@ func TestChatWithOptions_ExtraSystemPromptAppended(t *testing.T) {
 
 // TestChatWithOptions_ZeroOpts_NoSystemMutation 验证 opts 为零值时 system 消息不变
 func TestChatWithOptions_ZeroOpts_NoSystemMutation(t *testing.T) {
-	capLLM := &capturingLLMProvider{responses: []string{"ok"}}
+	capLLM := &capturingLLMProvider{responses: []llm.ChatCompletionResponse{{Content: "ok"}}}
 	a := &Agent{llmProvider: capLLM}
 	a.newConversation()
 	a.AddUserMessage("hello")
 
-	_, err := a.chatWithOptions(context.Background(), ChatOptions{})
+	_, _, err := a.chatWithOptions(context.Background(), ChatOptions{})
 	require.NoError(t, err)
 
 	req, ok := capLLM.lastRequest()
@@ -253,7 +253,9 @@ func TestPrepareGameOptions_NilPreparer(t *testing.T) {
 // GameContext → prepareGameOptions → chatStreamWithTools → LLM 请求 system 包含 ExtraSystemPrompt
 func TestChatStreamWithTools_GameContextInjected(t *testing.T) {
 	capLLM := &capturingLLMProvider{
-		responses: []string{"基于你的棋盘，建议升 8 人口。"},
+		responses: []llm.ChatCompletionResponse{
+			{Content: "基于你的棋盘，建议升 8 人口。"},
+		},
 	}
 	plugin := &mockGamePlugin{
 		id:      "mock-game-test-4",
@@ -301,9 +303,14 @@ func TestChatStreamWithTools_GameContextInjected(t *testing.T) {
 // ExtraSystemPrompt 在每一轮 LLM 调用中都被保留
 func TestChatStreamWithTools_ToolLoopPreservesExtraSystemPrompt(t *testing.T) {
 	capLLM := &capturingLLMProvider{
-		responses: []string{
-			`先看屏幕<|ToolCall|>[{"name":"__test_screenshot_5","parameters":{}}]<|/ToolCall|>`,
-			"基于截图，建议购买 2 星 Vayne。",
+		responses: []llm.ChatCompletionResponse{
+			{
+				Content: "先看屏幕",
+				ToolCalls: []llm.ToolCall{
+					{ID: "call_test_5", Name: "__test_screenshot_5", Arguments: "{}"},
+				},
+			},
+			{Content: "基于截图，建议购买 2 星 Vayne。"},
 		},
 	}
 

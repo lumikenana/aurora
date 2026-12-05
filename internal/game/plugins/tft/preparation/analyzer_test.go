@@ -199,10 +199,13 @@ func TestAnalyzer_Fingerprint_BenchChangeInvalidates(t *testing.T) {
 		Star: 1, Champion: grounder.ResolvedChampion{ID: "TFT18_Lulu", Cost: 2},
 	})
 
+	// cache hit：返回的是旧输入的缓存（bench 只有 Vayne）
 	out1 := a.Analyze(g1)
-	ts1 := out1.GeneratedAt
+	require.Len(t, out1.Bench, 1, "cache hit 应返回旧结果（1 个备战位）")
+
+	// cache miss：重新分析，bench 应包含新加的 Lulu
 	out2 := a.Analyze(g2)
-	assert.NotEqual(t, ts1, out2.GeneratedAt, "备战变化 → 重算")
+	require.Len(t, out2.Bench, 2, "备战变化 → 重算（2 个备战位）")
 }
 
 func TestAnalyzer_Fingerprint_ShopChangeInvalidates(t *testing.T) {
@@ -215,10 +218,13 @@ func TestAnalyzer_Fingerprint_ShopChangeInvalidates(t *testing.T) {
 		Champion: grounder.ResolvedChampion{ID: "TFT18_Lulu", Cost: 2}, Cost: 2,
 	})
 
+	// cache hit：返回的是旧输入的缓存（shop 只有 Ahri + Garen）
 	out1 := a.Analyze(g1)
-	ts1 := out1.GeneratedAt
+	require.Len(t, out1.Shop, 2, "cache hit 应返回旧结果（2 个商店位）")
+
+	// cache miss：重新分析，shop 应包含新加的 Lulu
 	out2 := a.Analyze(g2)
-	assert.NotEqual(t, ts1, out2.GeneratedAt, "商店变化 → 重算")
+	require.Len(t, out2.Shop, 3, "商店变化 → 重算（3 个商店位）")
 }
 
 func TestAnalyzer_Fingerprint_GoldChangeDoesNotInvalidate(t *testing.T) {

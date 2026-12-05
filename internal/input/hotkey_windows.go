@@ -226,7 +226,7 @@ func (h *windowsHotkeyListener) RegisterHotkey(hotkey Hotkey) errors.AppError {
 	err := h.runOnWindowThread(func() errors.AppError {
 		// 使用ID从1开始递增
 		localID := int(hotkey.ID)
-		log.Debugf("Calling RegisterHotKey: hwnd=%p, id=%d, mod=%d, vk=%d", h.hwnd, localID, hotkey.Modifier, hotkey.Key)
+		log.Debugf("Calling RegisterHotKey: hwnd=%d, id=%d, mod=%d, vk=%d", h.hwnd, localID, hotkey.Modifier, hotkey.Key)
 		ret, _, err := procRegisterHotKey.Call(h.hwnd, uintptr(localID), uintptr(hotkey.Modifier), uintptr(hotkey.Key))
 		if ret == 0 {
 			log.Errorf("❌ Failed to register hotkey: mod=%d, key=%d (already taken by another program?)", hotkey.Modifier, hotkey.Key)

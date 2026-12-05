@@ -8,6 +8,11 @@ import (
 )
 
 func TestParseStats(t *testing.T) {
+	// 跳过条件：data/communitydragon/tftsets.json 不存在（CI 沙箱 / 未拉取数据）
+	if _, err := os.Stat("../../../../data/communitydragon/tftsets.json"); err != nil {
+		t.Skip("tftsets.json not found; skipping real-file test")
+	}
+
 	p := New(Config{BaseDir: "../../../../data/communitydragon"})
 	stats, err := p.CountStats()
 	if err != nil {

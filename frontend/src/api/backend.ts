@@ -191,22 +191,6 @@ export async function saveWakeWordConfig(
   )
 }
 
-// ---- voice mode ----
-
-export type VoiceMode = 'ptt' | 'wakeword' | 'continuous'
-
-export async function getVoiceMode(): Promise<VoiceMode> {
-  return agentBindings().GetVoiceMode()
-}
-
-export async function setVoiceMode(mode: VoiceMode): Promise<void> {
-  return agentBindings().SetVoiceMode(mode)
-}
-
-export async function cycleVoiceMode(): Promise<VoiceMode> {
-  return agentBindings().CycleVoiceMode()
-}
-
 export async function getVoiceState(): Promise<string> {
   return agentBindings().GetVoiceState()
 }
@@ -395,7 +379,6 @@ export async function stopSpeaking(): Promise<void> {
 export type ShortcutAction =
   | 'quick_input'
   | 'ptt'
-  | 'cycle_voice_mode'
   | 'toggle_main_window'
   | 'toggle_overlay'
   | 'toggle_overlay_lock'

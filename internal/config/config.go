@@ -60,16 +60,15 @@ type Config struct {
 	TTS tts.Config `json:"tts"`
 	// 音频采集配置
 	Audio audio.Config `json:"audio"`
-	// 唤醒词检测配置
+	// 唤醒词检测配置（wakeword.enabled 即 WakeWord Trigger 开关；
+	// PTT Trigger 始终启用，无开关）
 	WakeWord wakeword.Config `json:"wakeword"`
-	// 当前语音模式: "ptt" / "wakeword" / "continuous"
-	VoiceMode string `json:"voice_mode"`
+	// 旧互斥语音模式键 "voice_mode"（"ptt" / "wakeword" / "continuous"）已于
+	// Phase 6 移除：PTT / WakeWord 改为并行 Trigger，不存在"当前模式"。
+	// 旧 JSON 键在反序列化时自动忽略，保存后自然淘汰；加载时的迁移见
+	// migrateLegacyVoiceMode（"wakeword" / "continuous" → wakeword.enabled=true）。
 	// 游戏 Overlay 配置（Phase 3 MVP）
 	Overlay OverlayConfig `json:"overlay"`
-	// 连续模式无输入自动退出秒数
-	ContinuousTimeoutSeconds int `json:"continuous_timeout_seconds"`
-	// 连续模式退出关键词
-	ContinuousExitCommands []string `json:"continuous_exit_commands"`
 }
 
 // OverlayConfig 游戏 Overlay 配置
@@ -130,28 +129,25 @@ func DefaultOverlayConfig() OverlayConfig {
 // DefaultConfig 返回默认配置
 func DefaultConfig() *Config {
 	return &Config{
-		LogLevel:                 "info",
-		AutoStart:                false,
-		StartMinimized:           false,
-		Theme:                    "dark",
-		WindowWidth:              800,
-		WindowHeight:             600,
-		RememberWindowPos:        false,
-		WindowX:                  0,
-		WindowY:                  0,
-		Shortcuts:                input.DefaultShortcuts(),
-		LLM:                      llm.DefaultConfig(),
-		Screenshot:               screenshot.DefaultConfig(),
-		Tool:                     tool.DefaultConfig(),
-		Game:                     game.DefaultConfig(),
-		Speech:                   speech.DefaultConfig(),
-		TTS:                      tts.DefaultConfig(),
-		Audio:                    audio.DefaultConfig(),
-		WakeWord:                 wakeword.DefaultConfig(),
-		VoiceMode:                "wakeword",
-		Overlay:                  DefaultOverlayConfig(),
-		ContinuousTimeoutSeconds: 30,
-		ContinuousExitCommands:   []string{"结束对话", "停止", "退出对话", "exit", "stop"},
+		LogLevel:          "info",
+		AutoStart:         false,
+		StartMinimized:    false,
+		Theme:             "dark",
+		WindowWidth:       800,
+		WindowHeight:      600,
+		RememberWindowPos: false,
+		WindowX:           0,
+		WindowY:           0,
+		Shortcuts:         input.DefaultShortcuts(),
+		LLM:               llm.DefaultConfig(),
+		Screenshot:        screenshot.DefaultConfig(),
+		Tool:              tool.DefaultConfig(),
+		Game:              game.DefaultConfig(),
+		Speech:            speech.DefaultConfig(),
+		TTS:               tts.DefaultConfig(),
+		Audio:             audio.DefaultConfig(),
+		WakeWord:          wakeword.DefaultConfig(),
+		Overlay:           DefaultOverlayConfig(),
 	}
 }
 
@@ -179,6 +175,9 @@ func Init() errors.AppError {
 		if err := json.Unmarshal(data, cfg); err != nil {
 			log.Warnf("Failed to parse config file, using defaults: %v", err)
 			cfg = DefaultConfig()
+		} else {
+			// 旧互斥 voice_mode 键 → Trigger 开关迁移（Phase 6）
+			migrateLegacyVoiceMode(data, cfg)
 		}
 	}
 
@@ -207,6 +206,30 @@ func backfillShortcutDefaults(cfg *Config) {
 	for action, combo := range defaults {
 		if cfg.Shortcuts[action] == "" {
 			cfg.Shortcuts[action] = combo
+		}
+	}
+}
+
+// migrateLegacyVoiceMode 旧互斥 "voice_mode" 键 → Trigger 开关迁移（Phase 6）。
+// PTT / WakeWord 不再是二选一的 VoiceMode，而是两个并行 Trigger：
+//   - PTT Trigger 始终启用（无配置项）
+//   - WakeWord Trigger 由 wakeword.enabled 控制
+//
+// 迁移规则：旧 voice_mode 为 "wakeword" / "continuous"（用户当时在使用唤醒）
+// → wakeword.enabled = true；其他值（"ptt" / 缺失 / 非法）保持 wakeword.enabled
+// 原值。只改内存值，旧 "voice_mode" 键随下次 Save 自然淘汰（struct 已无对应字段）。
+func migrateLegacyVoiceMode(data []byte, cfg *Config) {
+	var legacy struct {
+		VoiceMode string `json:"voice_mode"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return
+	}
+	switch legacy.VoiceMode {
+	case "wakeword", "continuous":
+		if !cfg.WakeWord.Enabled {
+			log.Infof("Migrating legacy voice_mode=%q: enabling wakeword trigger", legacy.VoiceMode)
+			cfg.WakeWord.Enabled = true
 		}
 	}
 }
